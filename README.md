@@ -179,6 +179,39 @@ scény neznámý stav — `VideoService` v Ol1nLLM ho neumí, StoryStudio ho mus
 obsloužit. Postup: `keyframe/keyframes` ve fázi keyframes, `beat/beats` při
 renderu; celý job je v minutách, klient polluje stejně jako u scén.
 
+### Podle videa (`drive_job.py`)
+
+Postava z obrázku zopakuje pohyb člověka z videa, které nahraje uživatel
+(plán: Ol1nLLM `docs/plan-pohyb-podle-videa.md`). Klip jde nahoru jednou
+podle obsahu, job pak nese jen jeho SHA-256 a vybraný úsek:
+
+```
+HEAD /v1/video/drives/<sha256>      200 = server klip má, 404 = nahrát
+PUT  /v1/video/drives/<sha256>      tělo = soubor (mp4/mov/webm) → 201 {seconds, fps, width, height, audio}
+POST /v1/video/jobs                 {drive: sha, start, seconds, audio, image, seed?, prompt?} → 202
+GET  /v1/video/jobs/<id>            kind "drive", phase "pose" → pak render/rife jako scéna
+```
+
+Meze vrací katalog jako `drive` (2–10 s úseku, klip do 120 s a 90 MB, odhad
+minut, zvuk ano/ne); starší appka klíč ignoruje. `PUT` hlídá velikost
+(413), shodu obsahu s SHA (409) a ffprobe (415, 422 u příliš dlouhého klipu).
+Klipy leží v `drives/` a maže je úklid po 7 dnech od posledního použití;
+když job přijde na smazaný klip, dostane 404 a appka ho nahraje znovu.
+
+Worker nejdřív spustí fázi **pose** (`drive_job.py prep <job>`):
+ořízne úsek, Sapiens2 v ComfyUI odhadne kostru ve videu i na obrázku
+(`SavePoseKpsAsJsonFile`, JSON po snímcích), vybere hlavní osobu a drží ji
+napříč snímky, odečte pomalý posun trupu (chůze ze záběru, kamera) a kostru
+přeměří na postavu z obrázku podle trupu (záloha ramena). Kostru pak
+nakreslí do `drive/tmp/<job>_pose.webm` a zapíše manifest s control beaty
+(VACE, `control_ref` originál). Pak už jede `chain.py` jako u scény;
+zvuk úseku jde přes `audio_file` místo generovaného soundtracku.
+Když trup není vidět aspoň v 70 % snímků, job skončí česky srozumitelnou
+chybou. Výdrž: pose ~45 s na 128 snímků, render ~3,5 min na 5 s.
+
+Engine je zatím B (VACE control). Wan 2.2 Animate (A) čeká na měření M0;
+API se tím nemění. Testy: `python -m unittest discover -s tests`.
+
 ## chain.py — dlouhý klip z jednoho obrázku
 
 Wan 2.2 umí najednou nejvýš **81 snímků** (5.06 s @ 16 fps) a `length` musí být

@@ -27,3 +27,5 @@ CLAUDE.local.md
 # devconv:end
 .venv/
 *.pyc
+/drives/
+/drive/tmp/
