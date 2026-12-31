@@ -18,7 +18,9 @@ jobs:
       - name: ffmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Syntaxe
-        run: python -m py_compile chain.py serve.py tools/*.py
+        run: python -m py_compile chain.py serve.py drive_job.py tools/*.py
+      - name: Podle videa (bez GPU)
+        run: pip install -q numpy pillow && python -m unittest discover -s tests -v
       - name: Scény
         run: python tools/check_scenes.py
       - name: Příběhy

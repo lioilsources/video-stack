@@ -1062,7 +1062,9 @@ def cmd_soundtrack(m, video):
     """Jedna skladba přes celé video: stopa dárce se smyčkou (acrossfade na
     švech) natáhne na délku videa a namuxuje místo dosavadní stopy. Video
     stream se jen kopíruje — žádné překódování, žádné riziko iOS formátu."""
-    track = soundtrack_track(m)
+    # audio_file = hotová stopa (zvuk z videa uživatele, drive_job.py): o vteřinu
+    # delší než video, takže se jen ořízne a nic se nesmyčkuje
+    track = m.get("audio_file") or soundtrack_track(m)
     dur, tdur = duration_s(video), duration_s(track)
     xf = 1.0
     n = max(1, math.ceil(1 + max(0.0, dur - tdur) / (tdur - xf)))
@@ -1099,7 +1101,7 @@ def cmd_assemble(m, upto):
                  with_audio=m["engine"] == "ltx", joins=joins_of(m, upto))
     n = nframes(dst)
     print("  %s  %d snímků = %.2f s" % (dst, n, duration_s(dst)))
-    if m.get("soundtrack"):
+    if m.get("soundtrack") or m.get("audio_file"):
         cmd_soundtrack(m, dst)
     return dst
 
@@ -1141,7 +1143,7 @@ def cmd_smooth(m, upto):
                  transition=m["transition"], bands=m["bands"], joins=joins)
     n = nframes(dst)
     print("  %s  %d snímků = %.2f s" % (dst, n, duration_s(dst)))
-    if m.get("soundtrack"):
+    if m.get("soundtrack") or m.get("audio_file"):
         cmd_soundtrack(m, dst)
     return dst
 

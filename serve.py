@@ -8,6 +8,12 @@
     GET  /v1/video/jobs/<id>               {status, position, beat, beats, phase, error}
     GET  /v1/video/jobs/<id>/result        video/mp4
 
+Podle videa (drive_job.py — pohyb z videa uživatele na obrázek):
+
+    HEAD /v1/video/drives/<sha256>         200 | 404 (video už na serveru je)
+    PUT  /v1/video/drives/<sha256>         tělo = soubor videa → 201 {id, seconds, fps, width, height, audio}
+    POST /v1/video/jobs                    {drive, start?, seconds?, audio?, image, seed?, prompt?}
+
 Příběhy (StoryStudio; tools/story.py — minutový anime příběh ze záběrů):
 
     GET  /v1/video/stories                 katalog ze stories/*.json, role postav
@@ -34,6 +40,8 @@ import urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import drive_job  # noqa: E402 — stdlib + numpy/PIL jen ve fázi pose
 COMFY = os.path.expanduser("~/Code/ComfyUI")
 IN, OUT = os.path.join(COMFY, "input"), os.path.join(COMFY, "output")
 SCENES, CHAINS, JOBS = (os.path.join(HERE, d) for d in ("scenes", "chains", "jobs"))
@@ -192,6 +200,10 @@ def load_scenes():
     return out
 
 
+def drive_job_public(meta):
+    return {k: meta[k] for k in ("seconds", "fps", "width", "height", "audio")}
+
+
 def public(scene):
     return {k: v for k, v in scene.items() if not k.startswith("_")}
 
@@ -338,6 +350,8 @@ class Jobs:
             beat = len({os.path.basename(s)[:5] for s in segs})
             if story_job:                      # fáze příběhu se ze souborů nepoznají — jen postup renderu
                 self.update(jid, beat=beat)
+            elif self.jobs[jid].get("kind") == "drive" and not os.path.exists(os.path.join(CHAINS, jid + ".json")):
+                self.update(jid, phase="pose")
             else:
                 self.update(jid, beat=beat,
                             phase="rife" if full else ("assemble" if len(segs) >= self.jobs[jid]["beats"] else "render"))
@@ -390,6 +404,14 @@ class Jobs:
              "created": time.time(), "started": None, "finished": None}
         return self.enqueue(j)
 
+    def submit_drive(self, jid, beats, seed, sha):
+        """Podle videa: worker nejdřív pustí fázi pose (drive_job.py prep),
+        která zapíše manifest, a pak chain.py jako u scény."""
+        j = {"id": jid, "kind": "drive", "scene": "drive", "drive": sha, "status": "queued", "beat": 0,
+             "beats": beats, "phase": None, "error": None, "seed": seed,
+             "created": time.time(), "started": None, "finished": None}
+        return self.enqueue(j)
+
     def requeue(self, jid, **kw):
         """Příběh po review: znovu do fronty s novou fází (render nebo přegenerování)."""
         with self.lock:
@@ -415,10 +437,15 @@ class Jobs:
             j = self.jobs.get(jid)
             if not j:
                 return None
-            if j["status"] not in ("done", "review") and j.get("stage") not in ("keyframes", "redo") \
+            # Běžící job dokončí worker (rc 0) nebo _watch. Zkratka podle souboru
+            # by ho ohlásila hotový už po slepení (`_full.mp4`), zatímco RIFE
+            # teprve píše `_32fps.mp4` — appka by stáhla 16 fps nebo půlku souboru.
+            if j["status"] not in ("done", "review", "running") and j.get("stage") not in ("keyframes", "redo") \
                     and os.path.exists(self.result_path(jid, j)):
                 j.update(status="done", phase=None, error=None, finished=time.time()); self._write(j)
             keys = ("id", "scene", "status", "beat", "beats", "phase", "error")
+            if j.get("kind") == "drive":
+                keys = ("id", "kind", "scene", "status", "beat", "beats", "phase", "error")
             if j.get("kind") == "story":
                 keys = ("id", "kind", "story", "stage", "status", "keyframe", "keyframes", "shots",
                         "beat", "beats", "phase", "error", "lang", "review", "hd")
@@ -479,11 +506,25 @@ class Jobs:
             return
         j = self.jobs[jid]
         story_job = j.get("kind") == "story"
-        self.update(jid, status="running", phase=None if story_job else "render", started=time.time())
+        drive = j.get("kind") == "drive"
+        self.update(jid, status="running", phase=None if story_job else ("pose" if drive else "render"),
+                    started=time.time())
         resume = jid in self.resume
         self.resume.discard(jid)
         if resume:
             comfy_reset(jid)
+        if drive and not os.path.exists(os.path.join(CHAINS, jid + ".json")):
+            # fáze pose: ořez, kostra, kontrola postavy, fit → manifest; po pádu
+            # (restart, odsunutí brokerem) se celá zopakuje — manifest vzniká až na konci
+            rc, tail = self._spawn(jid, [sys.executable, os.path.join(HERE, "drive_job.py"), "prep", jid])
+            if rc != 0 or not os.path.exists(os.path.join(CHAINS, jid + ".json")):
+                err = next((l for l in reversed(tail) if l.startswith("drive_job.py:")), None) \
+                    or (tail[-1] if tail else "fáze pose skončila s kódem %s" % rc)
+                err = err.replace("drive_job.py: ", "")
+                log("job", jid, "pose chyba:", err)
+                self.update(jid, status="error", error=err[:300], finished=time.time())
+                return
+            self.update(jid, phase="render")
         if story_job:
             sj = os.path.join(story_dir(jid), "story.json")
             base = [sys.executable, os.path.join(HERE, "tools", "story.py")]
@@ -499,13 +540,31 @@ class Jobs:
             rewrite_prompt(jid)
             cmd = [sys.executable, os.path.join(HERE, "chain.py"),
                    os.path.join("chains", jid + ".json"), "--all"] + (["--resume"] if resume else [])
+        rc, tail = self._spawn(jid, cmd)
+        if rc == 0 and story_job and j["stage"] in ("keyframes", "redo"):
+            log("job", jid, "keyframy hotové, čeká na schválení")
+            self.update(jid, status="review", phase="review", keyframe=j["keyframes"])
+        elif rc == 0 and os.path.exists(self.result_path(jid)):
+            log("job", jid, "hotovo")
+            self.update(jid, status="done", phase=None, finished=time.time())
+        else:
+            err = next((l for l in reversed(tail) if l.startswith(("chain.py:", "story.py:"))), None) \
+                or (tail[-1] if tail else "chain.py skončil s kódem %d" % rc)
+            log("job", jid, "chyba:", err)
+            self.update(jid, status="error", error=err[:300], finished=time.time())
+
+    def _spawn(self, jid, cmd):
+        """Proces jobu se stdout do jobs/<id>.log a postupem z jeho řádků → (rc, posledních 20 řádků)."""
         log("job", jid, "start:", " ".join(cmd[1:]))
         # stdout do souboru, ne do roury: chain.py musí přežít restart serveru
         # (s rourou umře na BrokenPipe při prvním printu po smrti čtenáře)
         logpath = os.path.join(JOBS, jid + ".log")
+        # jen nové řádky: log je společný pro fázi pose i chain.py a staré
+        # „== fáze: pose" by po ní vrátilo fázi zpátky
+        pos = os.path.getsize(logpath) if os.path.exists(logpath) else 0
         with open(logpath, "a") as fh:
             p = subprocess.Popen(cmd, cwd=HERE, stdout=fh, stderr=subprocess.STDOUT, text=True)
-        tail, pos = [], 0
+        tail = []
         while True:
             rc = p.poll()
             with open(logpath) as fh:
@@ -518,7 +577,8 @@ class Jobs:
                 f = re.match(r"== fáze: (\w+)", line)
                 if f:
                     ph = f.group(1)
-                    kw = {"keyframe": self.jobs[jid]["keyframes"]} if ph not in ("keyframes",) else {}
+                    kw = {"keyframe": self.jobs[jid]["keyframes"]} \
+                        if ph not in ("keyframes",) and "keyframes" in self.jobs[jid] else {}
                     self.update(jid, phase=ph, **kw)
                 elif re.match(r"\s*ok keyframe \d+", line):
                     self.update(jid, keyframe=self.jobs[jid].get("keyframe", 0) + 1)
@@ -531,17 +591,7 @@ class Jobs:
             if rc is not None:
                 break
             time.sleep(5)
-        if rc == 0 and story_job and j["stage"] in ("keyframes", "redo"):
-            log("job", jid, "keyframy hotové, čeká na schválení")
-            self.update(jid, status="review", phase="review", keyframe=j["keyframes"])
-        elif rc == 0 and os.path.exists(self.result_path(jid)):
-            log("job", jid, "hotovo")
-            self.update(jid, status="done", phase=None, finished=time.time())
-        else:
-            err = next((l for l in reversed(tail) if l.startswith(("chain.py:", "story.py:"))), None) \
-                or (tail[-1] if tail else "chain.py skončil s kódem %d" % rc)
-            log("job", jid, "chyba:", err)
-            self.update(jid, status="error", error=err[:300], finished=time.time())
+        return rc, tail
 
 
 def rewrite_prompt(jid):
@@ -595,7 +645,7 @@ def job_pid(jid):
             argv = open("/proc/%s/cmdline" % d, "rb").read().split(b"\0")
         except OSError:
             continue
-        if any(a.endswith(b"story.py") for a in argv) and jid.encode() in argv:
+        if any(a.endswith((b"story.py", b"drive_job.py")) for a in argv) and jid.encode() in argv:
             return int(d)
         if any(a.endswith(b"chain.py") for a in argv) and any(a.endswith(needle) for a in argv):
             found = int(d)
@@ -681,7 +731,9 @@ class Handler(BaseHTTPRequestHandler):
                                     "custom": {"max_beats": CUSTOM_MAX_BEATS,
                                                "max_prompt": CUSTOM_MAX_PROMPT,
                                                "seconds_per_beat": custom_scene(1)["seconds"],
-                                               "minutes_per_beat": custom_scene(1)["minutes_est"]}})
+                                               "minutes_per_beat": custom_scene(1)["minutes_est"]},
+                                    # volitelné jako custom: starší appka klíč ignoruje
+                                    "drive": drive_job.limits()})
         if path == PREFIX + "/stories":
             items = sorted(STORY_CATALOG.values(), key=lambda s: (s["_order"], s["id"]))
             return self._json(200, {"stories": [public_story(s) for s in items]})
@@ -723,6 +775,85 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(404, "varianta %s neexistuje" % (variant or "hlavní"))
         self._file(p, "video/mp4")
 
+    def _drive_sha(self):
+        m = re.fullmatch(PREFIX + r"/drives/([^/]+)", self.path.split("?", 1)[0].rstrip("/"))
+        return m and m.group(1)
+
+    def do_HEAD(self):
+        sha = self._drive_sha()
+        if sha is None:
+            self.send_response(404); self.end_headers(); return
+        meta = drive_job.drive_meta(sha) if drive_job.is_sha(sha) else None
+        if meta:
+            drive_job.touch(sha)
+        self.send_response(200 if meta else (404 if drive_job.is_sha(sha) else 400))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_PUT(self):
+        """Nahrání videa proudem pod otiskem obsahu: totéž video se nenahrává
+        dvakrát a přerušené nahrání nic nerozbije (dopíše se do .part)."""
+        sha = self._drive_sha()
+        if sha is None:
+            return self._err(404, "neznámá cesta")
+        if not drive_job.is_sha(sha):
+            return self._err(400, "čekám /drives/<sha256>, 64 hex znaků malými písmeny")
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0:
+            return self._err(411, "chybí Content-Length")
+        meta = drive_job.drive_meta(sha)
+        if meta:
+            drive_job.touch(sha)
+            self.close_connection = True               # tělo nečteme, spojení zavřít
+            return self._json(200, dict(drive_job_public(meta), id=sha))
+        if n > drive_job.MAX_UPLOAD_MB << 20:
+            self.close_connection = True
+            return self._err(413, "video má %.0f MB, limit je %d MB — zkrať ho ve Fotkách"
+                             % (n / (1 << 20), drive_job.MAX_UPLOAD_MB))
+        try:
+            meta = drive_job.store(self.rfile, n, sha)
+        except ValueError as e:
+            code, msg = e.args if len(e.args) == 2 else (400, str(e))
+            self.close_connection = True
+            return self._err(code, msg)
+        log("drive", sha[:12], "nahráno: %.1f s %dx%d%s, %.1f MB" % (
+            meta["seconds"], meta["width"], meta["height"], " se zvukem" if meta["audio"] else "", n / (1 << 20)))
+        self._json(201, dict(drive_job_public(meta), id=sha))
+
+    def _post_drive(self, body):
+        sha = body.get("drive")
+        if not drive_job.is_sha(sha):
+            return self._err(400, "drive: čekám sha256 nahraného videa")
+        meta = drive_job.drive_meta(sha)
+        if not meta:
+            return self._err(404, "video %s… na serveru není — nahraj ho znovu (PUT /drives/<sha256>)" % sha[:12])
+        try:
+            start, seconds, audio = drive_job.check_job(body, meta)
+        except ValueError as e:
+            return self._err(400, str(e))
+        prompt = body.get("prompt") if isinstance(body.get("prompt"), str) else ""
+        if len(prompt) > CUSTOM_MAX_PROMPT:
+            return self._err(400, "prompt je delší než %d znaků" % CUSTOM_MAX_PROMPT)
+        try:
+            im = decode_image(body.get("image") or "")
+        except ValueError as e:
+            return self._err(400, str(e))
+        seed = body.get("seed")
+        seed = int(seed) if isinstance(seed, int) and seed >= 0 else int.from_bytes(os.urandom(4), "big") >> 1
+        drive_job.touch(sha)
+        jid = JOBSTORE.new_id()
+        im.save(os.path.join(IN, "%s_src.png" % jid))
+        lens, _ = drive_job.beat_plan(seconds)
+        os.makedirs(CHAINS, exist_ok=True)
+        json.dump({"sha": sha, "drive": drive_job.drive_path(sha), "start": start, "seconds": seconds,
+                   "audio": audio, "source": "%s_src.png" % jid, "seed": seed, "prompt": prompt.strip()},
+                  open(os.path.join(CHAINS, jid + ".drive.json"), "w"), indent=2, ensure_ascii=False)
+        JOBSTORE.submit_drive(jid, len(lens), seed, sha)
+        log("job", jid, "přijat: podle videa", sha[:12], "%.1f–%.1f s" % (start, start + seconds),
+            "%dx%d" % im.size, "seed", seed, "se zvukem" if audio else "bez zvuku")
+        self._json(202, {"job_id": jid, "beats": len(lens), "seconds": round(seconds, 2), "audio": audio,
+                         "minutes_est": drive_job.minutes_est(len(lens))})
+
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/")
         if path == PREFIX + "/stories/jobs":
@@ -739,6 +870,12 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n))
         except ValueError:
             return self._err(400, "tělo není JSON")
+        if not isinstance(body, dict):
+            return self._err(400, "tělo není JSON objekt")
+        if body.get("drive") is not None:
+            if body.get("scene"):
+                return self._err(400, "drive a scene se vylučují")
+            return self._post_drive(body)
         prompt = (body.get("prompt") or "").strip() if isinstance(body.get("prompt"), str) else ""
         scene = SCENE_CATALOG.get(body.get("scene"))
         if not scene and not prompt:
@@ -898,12 +1035,21 @@ if __name__ == "__main__":
     # levné (~2 s) a drží GPU render na GPU pro všechny.
     def _cache_janitor():
         import chain
+        n = 0
         while True:
             time.sleep(120)
             try:
                 chain.drop_page_cache()
             except Exception:                          # noqa: BLE001 — úklid nesmí shodit server
                 pass
+            n += 1
+            if n % 30 == 1:                            # nahraná videa po TTL: jednou za hodinu
+                try:
+                    gone = drive_job.sweep()
+                    if gone:
+                        log("úklid: %d souborů z drives/ a drive/tmp/ po %d dnech" % (len(gone), drive_job.TTL_DAYS))
+                except Exception as e:                 # noqa: BLE001
+                    log("úklid selhal:", e)
     threading.Thread(target=_cache_janitor, daemon=True).start()
     log("video-api :%d, scény: %s" % (PORT, ", ".join(SCENE_CATALOG)))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
